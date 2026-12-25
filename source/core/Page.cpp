@@ -5,8 +5,12 @@
 // ============================================================================
 
 #include "Page.h"
+#include "BundleAssets.h"
+#include "PageBackground.h"
+#include "UnknownFields.h"
 #include "../objects/OcrTextObject.h"
 #include "../objects/TextBoxObject.h"
+#include "../objects/UnknownObject.h"
 #include <QUuid>       // Phase C.0.1: UUID generation for LinkObject position links
 #include <algorithm>
 #include <climits>  // For INT_MIN (Phase O3.5.5: affinity filtering)
@@ -53,6 +57,14 @@ VectorLayer* Page::addLayer(const QString& name)
     VectorLayer* ptr = layer.get();
     vectorLayers.push_back(std::move(layer));
     activeLayerIndex = static_cast<int>(vectorLayers.size()) - 1;
+    // What is above all layers stays there
+    const int above = activeLayerIndex - 1;
+    for (auto& object : objects) {
+        if (object->layerAffinity >= above) {
+            ++object->layerAffinity;
+        }
+    }
+    rebuildAffinityMap();
     modified = true;
     return ptr;
 }
@@ -266,6 +278,7 @@ int Page::duplicateLayer(int index)
     newLayer->visible = source->visible;
     newLayer->opacity = source->opacity;
     newLayer->locked = false;  // Unlock the copy for immediate editing
+    newLayer->unknown = source->unknown;
     
     // Deep copy strokes with new UUIDs
     for (const VectorStroke& stroke : source->strokes()) {
@@ -515,7 +528,7 @@ bool Page::updateObjectAffinity(const QString& id, int newAffinity)
 
 /**
  * @deprecated This method renders objects AFTER all layers, bypassing the affinity system.
- * Use DocumentViewport::renderPage() which calls renderObjectsWithAffinity() for proper
+ * The viewport renderer (QPainterCanvasRenderer::drawPage) calls renderObjectsWithAffinity() for proper
  * interleaved rendering based on layer affinity.
  * 
  * This method is kept for backward compatibility but should not be used for main rendering.
@@ -554,9 +567,7 @@ void Page::render(QPainter& painter, const QPixmap* pdfBackground, qreal zoom) c
 
 void Page::renderBackground(QPainter& painter, const QPixmap* pdfBackground, qreal zoom) const
 {
-    QRectF pageRect(0, 0, size.width() * zoom, size.height() * zoom);
-    
-    // Handle PDF and Custom backgrounds specially (they need pixmaps)
+    const QRectF pageRect(0, 0, size.width() * zoom, size.height() * zoom);
     if (backgroundType == BackgroundType::PDF) {
         painter.fillRect(pageRect, backgroundColor);
         if (pdfBackground && !pdfBackground->isNull()) {
@@ -564,77 +575,11 @@ void Page::renderBackground(QPainter& painter, const QPixmap* pdfBackground, qre
         }
         return;
     }
-    
-    if (backgroundType == BackgroundType::Custom) {
-        painter.fillRect(pageRect, backgroundColor);
-        if (!customBackground.isNull()) {
-            painter.drawPixmap(pageRect.toRect(), customBackground);
-        }
-        return;
-    }
-    
-    // For None/Grid/Lines, use the shared helper
-    // Note: spacing is scaled by zoom since we're drawing in zoomed coordinates
-    renderBackgroundPattern(
-        painter,
-        pageRect,
-        backgroundColor,
-        backgroundType,
-        gridColor,
-        gridSpacing * zoom,
-        lineSpacing * zoom,
-        1.0  // pen width
-    );
-}
-
-void Page::renderBackgroundPattern(
-    QPainter& painter,
-    const QRectF& rect,
-    const QColor& bgColor,
-    BackgroundType bgType,
-    const QColor& gridColor,
-    qreal gridSpacing,
-    qreal lineSpacing,
-    qreal penWidth)
-{
-    // Fill background color
-    painter.fillRect(rect, bgColor);
-    
-    // Draw pattern based on type
-    switch (bgType) {
-        case BackgroundType::None:
-        case BackgroundType::PDF:
-        case BackgroundType::Custom:
-            // These are handled elsewhere (PDF/Custom need pixmaps)
-            break;
-            
-        case BackgroundType::Grid:
-            {
-                painter.setPen(QPen(gridColor, penWidth));
-                
-                // Vertical lines
-                for (qreal x = rect.left() + gridSpacing; x < rect.right(); x += gridSpacing) {
-                    painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()));
-                }
-                
-                // Horizontal lines
-                for (qreal y = rect.top() + gridSpacing; y < rect.bottom(); y += gridSpacing) {
-                    painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y));
-                }
-            }
-            break;
-            
-        case BackgroundType::Lines:
-            {
-                painter.setPen(QPen(gridColor, penWidth));
-                
-                // Horizontal lines only
-                for (qreal y = rect.top() + lineSpacing; y < rect.bottom(); y += lineSpacing) {
-                    painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y));
-                }
-            }
-            break;
-    }
+    painter.save();
+    painter.scale(zoom, zoom);
+    PageBackground::paintPaper(painter, QRectF(QPointF(0, 0), size), backgroundColor,
+                               PageBackground::Style::of(*this), 1.0 / zoom);
+    painter.restore();
 }
 
 void Page::renderObjects(QPainter& painter, qreal zoom) const
@@ -712,9 +657,21 @@ void Page::renderObjectsWithAffinity(QPainter& painter, qreal zoom, int affinity
 
 // ===== Serialization =====
 
+namespace {
+
+constexpr const char* kPageFields[] = {
+    "uuid", "pageIndex", "width", "height", "backgroundType", "pdfPageNumber", "pdfSourceId",
+    "backgroundColor", "gridColor", "gridSpacing", "lineSpacing", "isBookmarked", "bookmarkLabel",
+    "activeLayerIndex", "layers", "objects",
+    "deleted", Revision::kNumber, Revision::kBy, Revision::kAt,
+    "coord_x", "coord_y"  // of tiles, see Document::tileData()
+};
+
+} // namespace
+
 QJsonObject Page::toJson() const
 {
-    QJsonObject obj;
+    QJsonObject obj = unknown;
     
     // Identity
     obj["uuid"] = uuid;  // Phase C.0.1: For LinkObject position links
@@ -751,27 +708,146 @@ QJsonObject Page::toJson() const
     }
     obj["layers"] = layersArray;
     
-    // Objects (skip unlocked OcrTextObjects — derived cache, reconstructed from .ocr.json)
-    QJsonArray objectsArray;
-    for (const auto& object : objects) {
-        if (object->type() == QStringLiteral("ocr_text")) {
-            auto* ocr = static_cast<OcrTextObject*>(object.get());
-            if (!ocr->ocrLocked)
-                continue;
-        }
-        objectsArray.append(object->toJson());
+    obj["objects"] = objectsToJson();
+    
+    revision.write(obj);
+    if (!deleted.isEmpty()) {
+        obj["deleted"] = deleted;
     }
-    obj["objects"] = objectsArray;
     
     return obj;
 }
 
+/// OCR texts that aren't locked are made from the OCR results
+static bool isDerived(const InsertedObject& object)
+{
+    return object.type() == QLatin1String("ocr_text")
+        && !static_cast<const OcrTextObject&>(object).ocrLocked;
+}
+
+QJsonArray Page::objectsToJson(bool withNumbers) const
+{
+    QJsonArray array;
+    for (const auto& object : objects) {
+        if (isDerived(*object)) {
+            continue;
+        }
+        QJsonObject json = object->toJson();
+        json[QStringLiteral("layer")] = layerOf(*object);
+        if (!withNumbers) {
+            json.remove(QStringLiteral("layerAffinity"));
+        }
+        array.append(json);
+    }
+    return array;
+}
+
+QString Page::layerOf(const InsertedObject& object) const
+{
+    if (!object.missingLayer.isEmpty()) {
+        return object.missingLayer;
+    }
+    const VectorLayer* tied = layer(object.layerAffinity + 1);
+    return tied ? tied->id : QString();
+}
+
+bool Page::tieToLayer(InsertedObject& object, const QString& layerId) const
+{
+    object.setLayerAffinity(layerCount() - 1);
+    if (layerId.isEmpty()) {
+        return true;
+    }
+    for (int i = 0; i < layerCount(); ++i) {
+        if (vectorLayers[i]->id == layerId) {
+            object.setLayerAffinity(i - 1);
+            return true;
+        }
+    }
+    object.missingLayer = layerId;
+    return false;
+}
+
+QStringList Page::contentIds() const
+{
+    QStringList ids;
+    for (const auto& layer : vectorLayers) {
+        ids.append(layer->id);
+        for (const VectorStroke& stroke : layer->strokes()) {
+            ids.append(stroke.id);
+        }
+    }
+    for (const auto& object : objects) {
+        if (!isDerived(*object)) {
+            ids.append(object->id);
+        }
+    }
+    return ids;
+}
+
+void Page::noteFileContent()
+{
+    m_fileIds = contentIds();
+}
+
+void Page::noteChange()
+{
+    revision.next();
+    const QStringList now = contentIds();
+    if (!m_fileIds.isEmpty() || !deleted.isEmpty()) {
+        const QSet<QString> here(now.cbegin(), now.cend());
+        QJsonArray gone;
+        for (const QString& id : std::as_const(m_fileIds)) {
+            if (!here.contains(id)) {
+                gone.append(id);
+            }
+        }
+        const QDateTime limit = QDateTime::currentDateTimeUtc().addDays(-kKeepDeletedDays);
+        QJsonArray kept;
+        for (const auto& value : std::as_const(deleted)) {
+            QJsonObject group = value.toObject();
+            if (Revision::toDateTime(group.value(QStringLiteral("at")).toString()) < limit) {
+                continue;
+            }
+            // Undo may have brought some back
+            const QJsonArray ids = group.value(QStringLiteral("ids")).toArray();
+            QJsonArray still;
+            for (const auto& id : ids) {
+                if (!here.contains(id.toString())) {
+                    still.append(id);
+                }
+            }
+            if (!still.isEmpty()) {
+                group[QStringLiteral("ids")] = still;
+                kept.append(group);
+            }
+        }
+        if (!gone.isEmpty()) {
+            kept.append(QJsonObject{{QStringLiteral("at"), revision.at},
+                                    {QStringLiteral("by"), revision.by},
+                                    {QStringLiteral("ids"), gone}});
+        }
+        deleted = kept;
+    }
+    m_fileIds = now;
+}
+
 std::unique_ptr<Page> Page::fromJson(const QJsonObject& obj)
+{
+    std::vector<std::unique_ptr<VectorLayer>> layers;
+    const QJsonArray layersArray = obj["layers"].toArray();
+    for (const auto& val : layersArray) {
+        layers.push_back(std::make_unique<VectorLayer>(VectorLayer::fromJson(val.toObject())));
+    }
+    return fromJson(obj, std::move(layers));
+}
+
+std::unique_ptr<Page> Page::fromJson(const QJsonObject& obj,
+                                     std::vector<std::unique_ptr<VectorLayer>> layers)
 {
     auto page = std::make_unique<Page>();
     
-    // Clear default layer (we'll load from JSON)
-    page->vectorLayers.clear();
+    // Replaces the default layer
+    page->vectorLayers = std::move(layers);
     
     // Identity
     // Phase C.0.1: Load UUID, or keep the generated one for legacy documents
@@ -801,14 +877,6 @@ std::unique_ptr<Page> Page::fromJson(const QJsonObject& obj)
     // Active layer
     page->activeLayerIndex = obj["activeLayerIndex"].toInt(0);
     
-    // Layers
-    QJsonArray layersArray = obj["layers"].toArray();
-    for (const auto& val : layersArray) {
-        page->vectorLayers.push_back(
-            std::make_unique<VectorLayer>(VectorLayer::fromJson(val.toObject()))
-        );
-    }
-    
     // Ensure at least one layer exists
     if (page->vectorLayers.empty()) {
         page->vectorLayers.push_back(std::make_unique<VectorLayer>("Layer 1"));
@@ -822,11 +890,21 @@ std::unique_ptr<Page> Page::fromJson(const QJsonObject& obj)
     // Objects
     QJsonArray objectsArray = obj["objects"].toArray();
     for (const auto& val : objectsArray) {
-        auto object = InsertedObject::fromJson(val.toObject());
+        const QJsonObject json = val.toObject();
+        auto object = InsertedObject::fromJson(json);
         if (object) {
+            // Older versions have only the number, which the object reads itself
+            if (json.contains(QStringLiteral("layer"))) {
+                page->tieToLayer(*object, json.value(QStringLiteral("layer")).toString());
+            }
             page->objects.push_back(std::move(object));
         }
     }
+    
+    page->unknown = unknownOf(obj);
+    page->revision = Revision::read(obj);
+    page->deleted = obj["deleted"].toArray();
+    page->noteFileContent();
     
     // Build affinity map after loading all objects
     page->rebuildAffinityMap();
@@ -835,7 +913,7 @@ std::unique_ptr<Page> Page::fromJson(const QJsonObject& obj)
     return page;
 }
 
-int Page::loadImages(const QString& basePath)
+int Page::loadImages(const QString& basePath, const QHash<QString, QImage>& decoded)
 {
     if (basePath.isEmpty()) {
         #ifdef SPEEDYNOTE_DEBUG
@@ -851,7 +929,14 @@ int Page::loadImages(const QString& basePath)
         // loadAssets() returns true for objects without external assets (base class)
         // For ImageObject, it loads the pixmap from the assets folder
         if (!obj->isAssetLoaded()) {  // Only load if not already loaded
-            if (obj->loadAssets(basePath)) {
+            auto* image = decoded.isEmpty() ? nullptr : dynamic_cast<ImageObject*>(obj.get());
+            auto* other = decoded.isEmpty() ? nullptr : dynamic_cast<UnknownObject*>(obj.get());
+            if (other) {
+                other->setPreview(decoded.value(other->previewPath(basePath)));
+            }
+            if ((image && image->adoptFileImage(decoded.value(image->fullPath(basePath))))
+                || (other && other->hasPreview())
+                || obj->loadAssets(basePath)) {
                 loaded++;
 #ifdef SPEEDYNOTE_DEBUG
                 qDebug() << "Page::loadImages: Loaded asset for" << obj->type() 
@@ -945,6 +1030,39 @@ bool Page::hasContent() const
     
     // Check for objects
     return !objects.empty();
+}
+
+QJsonObject Page::unknownOf(const QJsonObject& obj)
+{
+    return UnknownFields::of(obj, kPageFields);
+}
+
+bool Page::hasUnknown() const
+{
+    return !unknown.isEmpty() || !unlistedLayers.empty()
+        || std::any_of(vectorLayers.cbegin(), vectorLayers.cend(),
+                       [](const auto& layer) { return !layer->unknown.isEmpty(); });
+}
+
+bool Page::isPlainPdfPage() const
+{
+    if (backgroundType != BackgroundType::PDF || isBookmarked || hasContent() || hasUnknown()
+        || vectorLayers.size() != 1) {
+        return false;
+    }
+    const VectorLayer& layer = *vectorLayers.front();
+    return layer.visible && !layer.locked && layer.opacity == 1.0
+        && layer.name == Page().vectorLayers.front()->name;
+}
+
+QStringList Page::assets() const
+{
+    QStringList files = BundleAssets::listed(unknown);
+    for (const auto& object : objects) {
+        files += object->assets();
+    }
+    files.removeDuplicates();
+    return files;
 }
 
 void Page::clearContent()

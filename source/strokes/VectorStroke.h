@@ -8,6 +8,7 @@
 // ============================================================================
 
 #include "StrokePoint.h"
+#include "../core/UnknownFields.h"
 
 #include <QMetaType>
 #include <QString>
@@ -40,6 +41,9 @@ struct VectorStroke {
     /// eraser's broad phase is O(1) per stroke instead of walking every point.
     /// Negative until computed; maxHalfWidth() then falls back to a scan.
     qreal cachedMaxHalfWidth = -1.0;
+    /// What a newer version stored with the stroke. Pieces and copies have it
+    /// too. Usually empty, which takes a pointer.
+    QJsonObject unknown;
     
     /**
      * @brief Default constructor.
@@ -293,7 +297,7 @@ struct VectorStroke {
 
         const auto inside = [&polygon](const QPointF& pt) {
             // Odd-even matches the hit test the whole-stroke lasso uses
-            // (strokeIntersectsLasso), so both modes agree on the region.
+            // (StrokeTiles::intersectsLasso), so both modes agree on the region.
             return polygon.containsPoint(pt, Qt::OddEvenFill);
         };
 
@@ -497,7 +501,7 @@ struct VectorStroke {
      * @return JSON object containing id, color, thickness, and points array.
      */
     QJsonObject toJson() const {
-        QJsonObject obj;
+        QJsonObject obj = unknown;
         obj["id"] = id;
         obj["color"] = color.name(QColor::HexArgb);
         obj["thickness"] = baseThickness;
@@ -512,22 +516,42 @@ struct VectorStroke {
     /**
      * @brief Deserialize from JSON.
      * @param obj JSON object containing stroke data.
+     * @param lists Points read before: "points" may be an index into these,
+     *              which are moved from (see ContainerFile).
      * @return VectorStroke with values from JSON (bounding box auto-calculated).
      */
-    static VectorStroke fromJson(const QJsonObject& obj) {
+    static VectorStroke fromJson(const QJsonObject& obj,
+                                 QVector<QVector<StrokePoint>>* lists = nullptr) {
         VectorStroke stroke;
-        stroke.id = obj["id"].toString();
-        stroke.color = QColor(obj["color"].toString());
-        stroke.baseThickness = obj["thickness"].toDouble(5.0);
+        // Latin-1 keys, as in StrokePoint
+        const QJsonValue id = obj[QLatin1String("id")];
+        const QJsonValue color = obj[QLatin1String("color")];
+        const QJsonValue thickness = obj[QLatin1String("thickness")];
+        const QJsonValue points = obj[QLatin1String("points")];
+        stroke.id = id.toString();
+        stroke.color = QColor(color.toString());
+        stroke.baseThickness = thickness.toDouble(5.0);
+        
+        // Counting is enough to see that there is nothing else, for nearly every stroke
+        if (obj.size() != !id.isUndefined() + !color.isUndefined()
+                              + !thickness.isUndefined() + !points.isUndefined()) {
+            static constexpr const char* kFields[] = {"id", "color", "thickness", "points"};
+            stroke.unknown = UnknownFields::of(obj, kFields);
+        }
         
         // Generate UUID if missing (for backwards compatibility)
         if (stroke.id.isEmpty()) {
             stroke.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         }
         
-        QJsonArray pointsArray = obj["points"].toArray();
-        for (const auto& val : pointsArray) {
-            stroke.points.append(StrokePoint::fromJson(val.toObject()));
+        if (const int list = points.toInt(-1); lists && list >= 0 && list < lists->size()) {
+            stroke.points = std::move((*lists)[list]);
+        } else {
+            const QJsonArray pointsArray = points.toArray();
+            stroke.points.reserve(pointsArray.size());
+            for (const auto& val : pointsArray) {
+                stroke.points.append(StrokePoint::fromJson(val.toObject()));
+            }
         }
         stroke.updateBoundingBox();
         return stroke;

@@ -1,4 +1,10 @@
-# SpeedyNote
+# SpeedyNote+
+
+[SpeedyNote](https://github.com/alpha-liu-01/SpeedyNote) 的 Windows 定制 Fork：横向翻页、浮动笔盒、压感调节、文档视图记忆和原生标题栏。
+
+2026-12-26：合入上游 `2.x_alpha`（`b3c369f`）。测试版使用上游画布，不启用 1.x 的自制缩略图预渲染。原项目及本 Fork 均按 [GPL-3.0](LICENSE) 发布。下方保留上游说明和第三方许可。
+
+## 上游 SpeedyNote
 
 <div align="center">
 
@@ -97,11 +103,14 @@
 
 | Platform    | Minimum                  | Recommended      |
 | ----------- | ------------------------ | ---------------- |
-| **Windows** | Windows 7 SP1          | Windows 11       |
+| **Windows** | Windows 10 1809, 64-bit ¹ | Windows 11       |
 | **macOS**   | macOS 12                 | macOS 15+        |
-| **Linux**   | Ubuntu 22.04 / Fedora 38 | Any with Qt 6.4+ |
+| **Linux**   | Ubuntu 22.04 / Fedora 38 | Any with Qt 6.9+ ² |
 | **Android** | Android 9 (API 28)       | Android 13+      |
 | **iPadOS**  | iPadOS 16.0              | iPadOS 17+       |
+
+¹ For Windows 7 and 32-bit Windows, use [SpeedyNote 1.6.3](https://github.com/alpha-liu-01/SpeedyNote/releases/tag/v1.6.3).  
+² With an older Qt, the CPU draws the canvas instead of the GPU.
 
 **Hardware:** Any x86_64 or ARM64 CPU. Tested on Intel Core i5 470UM (2010), Celeron N4000, Snapdragon 7c Gen 2, Rockchip RK3399, Apple M4
 

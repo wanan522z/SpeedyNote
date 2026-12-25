@@ -6,6 +6,7 @@
 #include <QUrl>
 #include <QPainter>
 #include <QPixmap>
+#include <QJsonArray>
 #include <memory>
 
 /**
@@ -18,7 +19,8 @@ struct LinkSlot {
         Empty,      ///< Slot is unused
         Position,   ///< Links to a page position (pageUuid + coordinates) or edgeless position
         Url,        ///< Links to an external URL
-        Markdown    ///< Links to a markdown note (by ID)
+        Markdown,   ///< Links to a markdown note (by ID)
+        Unknown     ///< Something only a newer version knows; all of it is in `unknown`
     };
     
     Type type = Type::Empty;
@@ -62,6 +64,9 @@ struct LinkSlot {
     
     // Markdown link data
     QString markdownNoteId;
+    
+    /// What a newer version stored with it
+    QJsonObject unknown;
     
     // Serialization
     QJsonObject toJson() const;
@@ -118,6 +123,19 @@ public:
     
     /// Optional highlight geometry. Empty for a standalone link icon.
     HighlightRegion region;
+
+    /**
+     * @brief Whether an object is an annotation: a link that marks text.
+     *
+     * Its geometry belongs to the text it marks, which is why it refuses to be
+     * dragged, resized or rotated. A link with an empty region is a standalone
+     * icon rather than an annotation, and moves as freely as any other object.
+     */
+    static bool isAnnotation(const InsertedObject* obj)
+    {
+        const auto* link = dynamic_cast<const LinkObject*>(obj);
+        return link && !link->region.isEmpty();
+    }
     
     // The 3 link slots (named linkSlots to avoid Qt 'slots' keyword conflict)
     LinkSlot linkSlots[SLOT_COUNT];
@@ -127,11 +145,18 @@ public:
     
     // InsertedObject interface
     void render(QPainter& painter, qreal zoom) const override;
-    void renderPreview(QPainter& painter) const;
     QString type() const override { return QStringLiteral("link"); }
     QJsonObject toJson() const override;
     void loadFromJson(const QJsonObject& obj) override;
+    /// Annotations have the size of the text they mark, or of the icon.
+    bool hasHandles() const override { return false; }
     bool containsPoint(const QPointF& pt) const override;
+    size_t pictureKey() const override;
+    QRectF pictureBounds() const override;
+    qreal pictureRotation() const override { return 0.0; }
+    std::unique_ptr<InsertedObject> pictureCopy() const override;
+    /// Highlights and web addresses become PDF annotations; the badge is for the app.
+    std::unique_ptr<InsertedObject> exportCopy(bool) const override { return nullptr; }
     
     // LinkObject-specific methods
     int filledSlotCount() const;
@@ -175,7 +200,19 @@ public:
      */
     bool shouldShowIcon() const;
     
+    /// Where render() puts the badge at 100 %: on whole units.
+    QRectF drawnIconRect() const { return QRectF(iconRect().topLeft().toPoint(), iconRect().size()); }
+    
+    /// The badge, @p size pixels wide. The last one is kept.
+    QPixmap icon(qreal size) const { return tintedIcon(iconColor, size); }
+    
+protected:
+    bool knowsField(const QString& name) const override;
+    QStringList ownAssets() const override;
+    
 private:
+    QJsonArray m_moreSlots;   ///< From a version with more than SLOT_COUNT
+
     /// Paint the highlight rects for the current style.
     void renderRegion(QPainter& painter, qreal zoom) const;
     

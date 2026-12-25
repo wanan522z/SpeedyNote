@@ -21,6 +21,7 @@
 #include <QSizeF>
 #include <QRectF>
 #include <QJsonObject>
+#include <QStringList>
 #include <QUuid>
 #include <QPainter>
 #include <memory>
@@ -55,6 +56,14 @@ public:
      * The zOrder property only affects ordering among objects with the SAME affinity.
      */
     int layerAffinity = -1;
+    
+    /**
+     * @brief The layer the object belongs to, if the notebook doesn't have it.
+     *
+     * Files name the layer by its id (see Page::layerOf()). If a sync program
+     * delivers the page before the list of layers, the id has to be kept.
+     */
+    QString missingLayer;
     
     /**
      * @brief Default constructor.
@@ -96,7 +105,8 @@ public:
      * @return JSON object containing object data.
      * 
      * Base implementation saves common properties.
-     * Subclasses should call base and add their specific data.
+     * Subclasses should call base and add their specific data, and name every
+     * field in knowsField().
      */
     virtual QJsonObject toJson() const;
     
@@ -108,6 +118,17 @@ public:
      * Subclasses should call base and load their specific data.
      */
     virtual void loadFromJson(const QJsonObject& obj);
+    
+    /**
+     * @brief Every file of the notebook this object uses, as in BundleAssets.
+     * 
+     * Whoever cleans up or copies goes by this. Includes what a newer version
+     * listed.
+     */
+    QStringList assets() const;
+    
+    /// Whether the size and the rotation can be changed by dragging handles.
+    virtual bool hasHandles() const { return true; }
     
     /**
      * @brief Check if a point is inside this object (for selection/hit testing).
@@ -162,6 +183,54 @@ public:
      */
     virtual bool isAssetLoaded() const { return true; }
     
+    // ===== Pictures =====
+    // For whoever keeps what render() draws, as the GPU canvas does (R4 Task
+    // 4.5). The fields are public and change in many places, so nothing counts
+    // the changes: the key is made from what is there.
+    
+    /// Tells this object from every other there has been.
+    quint64 instance() const { return m_instance; }
+    
+    /**
+     * @brief Differs whenever render() would draw something else.
+     * 
+     * Not for another position, visibility or rotation, unless it changes more
+     * than where the same picture goes.
+     * 
+     * A subclass that draws from another field must add it here
+     * (ObjectPictureTests checks each of them).
+     */
+    virtual size_t pictureKey() const = 0;
+    
+    /// What render() covers without the rotation. Page coordinates.
+    virtual QRectF pictureBounds() const { return boundingRect(); }
+    
+    /// How far render() turns that around the centre of boundingRect(), in degrees.
+    virtual qreal pictureRotation() const { return rotation; }
+    
+    /// An object of its own that render() draws the same, for another thread.
+    /// (Except a loaded ImageObject: there, take its pixmap().)
+    virtual std::unique_ptr<InsertedObject> pictureCopy() const = 0;
+    
+    /**
+     * @brief The object as it belongs in an exported PDF, where render() draws it.
+     * @param darken The export makes light ink dark, for printing. Whatever is
+     *        light on dark has to become dark on light with it.
+     * @return nullptr if it has no place there: it only means something in the
+     *         app, or the exporter writes it in a way of its own.
+     */
+    virtual std::unique_ptr<InsertedObject> exportCopy(bool darken) const
+    {
+        Q_UNUSED(darken);
+        return pictureCopy();
+    }
+    
+    /// Settle a size that follows from the content, as render() would.
+    virtual void prepareLayout() const {}
+    
+    /// render() at 100 %, as if it weren't rotated.
+    void renderUpright(QPainter& painter, bool withoutText = false) const;
+    
     // ===== Common Helpers =====
     
     /**
@@ -177,7 +246,11 @@ public:
      * Note: Changing affinity requires updating the containing Page's affinity map.
      * Use Page::updateObjectAffinity() to properly re-group the object.
      */
-    void setLayerAffinity(int affinity) { layerAffinity = affinity; }
+    void setLayerAffinity(int affinity)
+    {
+        layerAffinity = affinity;
+        missingLayer.clear();
+    }
     
     /**
      * @brief Get the bounding rectangle of this object.
@@ -217,10 +290,40 @@ public:
     /**
      * @brief Create an InsertedObject from JSON (factory method).
      * @param obj JSON object containing object data (must have "type" field).
-     * @return Unique pointer to the created object, or nullptr if type unknown.
+     * @return Unique pointer to the created object, or nullptr if there is no type.
      * 
      * This factory reads the "type" field and creates the appropriate subclass.
-     * New object types should be registered here.
+     * New object types should be registered here. For all others there is
+     * UnknownObject.
      */
     static std::unique_ptr<InsertedObject> fromJson(const QJsonObject& obj);
+
+protected:
+    /// Whether toJson() may write a field of this name. All others are kept as
+    /// they were read. Subclasses add theirs to the base's.
+    virtual bool knowsField(const QString& name) const;
+    
+    /// The files that follow from this object's own fields.
+    virtual QStringList ownAssets() const { return {}; }
+    
+    /// To write @p name again as it was read, though this class knows it.
+    void keepField(const QString& name, const QJsonValue& value) { m_unknown.insert(name, value); }
+    
+    /// What was read and not understood.
+    const QJsonObject& unknownFields() const { return m_unknown; }
+    
+    /// render() of something with text, which an editor shows in its place.
+    virtual void renderWithoutText(QPainter& painter, qreal zoom) const { render(painter, zoom); }
+    
+    /// For pictureCopy(): the common fields.
+    void copyPictureTo(InsertedObject& copy) const;
+
+private:
+    friend class FutureNotebookTests;
+    Q_DISABLE_COPY_MOVE(InsertedObject)
+    void keepUnknown(const QJsonObject& obj);
+    static quint64 nextInstance();
+    const quint64 m_instance = nextInstance();
+    QJsonObject m_unknown;
+    QStringList m_otherAssets;   ///< Listed in the file, but not in ownAssets()
 };

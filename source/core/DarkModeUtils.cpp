@@ -93,8 +93,10 @@ void invertImageLightness(QImage& image, const QVector<QRect>& imageRegions)
 {
     if (image.isNull()) return;
 
-    // Convert to non-premultiplied ARGB32 for correct per-pixel manipulation
-    if (image.format() != QImage::Format_ARGB32) {
+    // Work on straight (non-premultiplied) pixels. RGB32 qualifies as is: its
+    // alpha byte is always 0xff, and the loop below writes alpha back
+    // unchanged, so opaque images (PDF tiles) stay opaque without a copy.
+    if (image.format() != QImage::Format_ARGB32 && image.format() != QImage::Format_RGB32) {
         image = image.convertToFormat(QImage::Format_ARGB32);
     }
 
@@ -163,6 +165,16 @@ QColor darkenColorForExport(const QColor& color)
     SN_ColorFloat h, s, l, a;
     color.getHslF(&h, &s, &l, &a);
     if (l > SN_ColorFloat(0.5)) {
+        l = SN_ColorFloat(1) - l;
+    }
+    return QColor::fromHslF(h, s, l, a);
+}
+
+QColor lightenColorForExport(const QColor& color)
+{
+    SN_ColorFloat h, s, l, a;
+    color.getHslF(&h, &s, &l, &a);
+    if (l < SN_ColorFloat(0.5)) {
         l = SN_ColorFloat(1) - l;
     }
     return QColor::fromHslF(h, s, l, a);

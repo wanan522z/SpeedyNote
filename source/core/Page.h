@@ -18,12 +18,14 @@
 #include "../objects/InsertedObject.h"
 #include "../objects/ImageObject.h"
 #include "../ocr/OcrTextBlock.h"
+#include "Revision.h"
 
 #include <QSizeF>
 #include <QColor>
 #include <QPixmap>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QHash>
 #include <QSet>
 #include <vector>
 #include <memory>
@@ -77,6 +79,19 @@ public:
     // but std::unique_ptr is move-only
     std::vector<std::unique_ptr<VectorLayer>> vectorLayers;  ///< Layers (index 0 = bottom)
     int activeLayerIndex = 0;                                 ///< Currently active layer
+    
+    QJsonObject unknown;                ///< What a newer version stored with the page
+    
+    /// Layers in a tile's file that the notebook doesn't list. They are not shown,
+    /// but stay in the file: the list may only be late (sync).
+    std::vector<std::unique_ptr<VectorLayer>> unlistedLayers;
+    
+    // ===== Changes =====
+    Revision revision;                  ///< As in the page's file
+    /// Strokes, objects and layers that were deleted: [{"at", "by", "ids"}]. Tells
+    /// a device that still has them that they are not new.
+    QJsonArray deleted;
+    static constexpr int kKeepDeletedDays = 90;
     
     // ===== Inserted Objects =====
     std::vector<std::unique_ptr<InsertedObject>> objects;    ///< All inserted objects
@@ -328,7 +343,7 @@ public:
      * @param zoom Zoom level (1.0 = 100%).
      * 
      * @deprecated This method renders objects AFTER all layers, bypassing the affinity system.
-     * For live rendering, DocumentViewport::renderPage() calls renderObjectsWithAffinity() 
+     * For live rendering, QPainterCanvasRenderer::drawPage() calls renderObjectsWithAffinity()
      * for proper interleaved rendering based on layer affinity.
      * 
      * This method may be used for simple export/preview where affinity doesn't matter.
@@ -343,35 +358,6 @@ public:
      * @param zoom Zoom level.
      */
     void renderBackground(QPainter& painter, const QPixmap* pdfBackground = nullptr, qreal zoom = 1.0) const;
-    
-    /**
-     * @brief Static helper to render a background pattern (Grid/Lines/None).
-     * 
-     * Used by both:
-     * - Page::renderBackground() for existing pages
-     * - DocumentViewport::renderEdgelessMode() for empty tile coordinates
-     * 
-     * This avoids duplicating grid/lines rendering logic.
-     * 
-     * @param painter The QPainter to render to (should be positioned at page/tile origin).
-     * @param rect The rectangle to fill (in painter's coordinate system).
-     * @param bgColor Background fill color.
-     * @param bgType Background type (None, Grid, or Lines - PDF/Custom handled separately).
-     * @param gridColor Color for grid/lines.
-     * @param gridSpacing Spacing between grid lines (ignored for Lines type).
-     * @param lineSpacing Spacing between horizontal lines (ignored for Grid type).
-     * @param penWidth Pen width for grid/lines (typically 1.0).
-     */
-    static void renderBackgroundPattern(
-        QPainter& painter,
-        const QRectF& rect,
-        const QColor& bgColor,
-        BackgroundType bgType,
-        const QColor& gridColor,
-        qreal gridSpacing,
-        qreal lineSpacing,
-        qreal penWidth = 1.0
-    );
     
     /**
      * @brief Render just the inserted objects (Task 1.3.7).
@@ -446,6 +432,31 @@ public:
     QJsonObject toJson() const;
     
     /**
+     * @brief The objects as they are in the page's file.
+     * @param withNumbers Also the number of the layer, for SpeedyNote 1.x.
+     *
+     * Without OCR texts that aren't locked, which are made from the OCR results.
+     */
+    QJsonArray objectsToJson(bool withNumbers = false) const;
+    
+    /**
+     * @brief The id of the layer an object belongs to; empty if it is above all.
+     *
+     * It is drawn just below the strokes of that layer, and moves with it. That
+     * layer's index is layerAffinity + 1.
+     */
+    QString layerOf(const InsertedObject& object) const;
+    /// Ties the object to the layer with that id. False if there is no such layer:
+    /// then it is above all, but the id is kept.
+    bool tieToLayer(InsertedObject& object, const QString& layerId) const;
+    
+    /// To be called when the page's file is written: one more revision, and what is
+    /// gone since the last time is noted in `deleted`.
+    void noteChange();
+    /// To be called when the page was read from its file.
+    void noteFileContent();
+    
+    /**
      * @brief Deserialize page from JSON.
      * @param obj JSON object containing page data.
      * @return Page with data loaded from JSON.
@@ -453,6 +464,9 @@ public:
      * Note: Images in objects are not loaded - call loadImages() separately.
      */
     static std::unique_ptr<Page> fromJson(const QJsonObject& obj);
+    /// The same with the layers already made from it; ignores obj["layers"].
+    static std::unique_ptr<Page> fromJson(const QJsonObject& obj,
+                                          std::vector<std::unique_ptr<VectorLayer>> layers);
     
     /**
      * @brief Load all images in objects from disk.
@@ -462,7 +476,7 @@ public:
      * Phase O1.6: Images are stored in assets/images/ subdirectory.
      * Each ImageObject's fullPath() resolves against basePath/assets/images/.
      */
-    int loadImages(const QString& basePath);
+    int loadImages(const QString& basePath, const QHash<QString, QImage>& decoded = {});
     
     // ===== Factory Methods =====
     
@@ -488,6 +502,20 @@ public:
      */
     bool hasContent() const;
     
+    /// The fields of a page's or tile's JSON that this version doesn't know.
+    static QJsonObject unknownOf(const QJsonObject& obj);
+    
+    /// Whether the page or a layer has anything from a newer version. (Objects
+    /// and strokes count as content.)
+    bool hasUnknown() const;
+    
+    /// A page as made from the PDF alone. Its file would say nothing more, so
+    /// there is none.
+    bool isPlainPdfPage() const;
+    
+    /// Every file of the notebook this page uses, as in BundleAssets.
+    QStringList assets() const;
+    
     /**
      * @brief Clear all content (strokes and objects).
      */
@@ -500,4 +528,8 @@ public:
      * Useful for edgeless canvas mode.
      */
     QRectF contentBoundingRect() const;
+
+private:
+    QStringList contentIds() const;
+    QStringList m_fileIds;  ///< Strokes, objects and layers that are in the page's file
 };

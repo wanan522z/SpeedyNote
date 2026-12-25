@@ -9,10 +9,18 @@
 #include "LinkObject.h"
 #include "TextBoxObject.h"
 #include "OcrTextObject.h"
+#include "UnknownObject.h"
+
+#include "../core/BundleAssets.h"
+#include "../core/UnknownFields.h"
+
+#include <QJsonArray>
+
+#include <atomic>
 
 QJsonObject InsertedObject::toJson() const
 {
-    QJsonObject obj;
+    QJsonObject obj = m_unknown;
     
     // Type identifier (subclasses provide this)
     obj["type"] = type();
@@ -29,7 +37,45 @@ QJsonObject InsertedObject::toJson() const
     obj["rotation"] = rotation;
     obj["layerAffinity"] = layerAffinity;
     
+    if (const QStringList files = assets(); !files.isEmpty()) {
+        obj["assets"] = QJsonArray::fromStringList(files);
+    }
+    
     return obj;
+}
+
+bool InsertedObject::knowsField(const QString& name) const
+{
+    static constexpr const char* kFields[] = {
+        "type", "id", "x", "y", "width", "height", "zOrder", "locked", "visible", "rotation",
+        "layerAffinity", "layer", "assets"};
+    return UnknownFields::contains(kFields, name);
+}
+
+QStringList InsertedObject::assets() const
+{
+    QStringList files = ownAssets();
+    for (const QString& file : m_otherAssets) {
+        if (!files.contains(file)) {
+            files.append(file);
+        }
+    }
+    return files;
+}
+
+void InsertedObject::keepUnknown(const QJsonObject& obj)
+{
+    // What loadFromJson() kept, stays
+    const QJsonObject unknown =
+        UnknownFields::without(obj, [this](const QString& name) { return knowsField(name); });
+    for (auto it = unknown.constBegin(); it != unknown.constEnd(); ++it) {
+        m_unknown.insert(it.key(), it.value());
+    }
+    m_otherAssets = BundleAssets::listed(obj);
+    const QStringList own = ownAssets();
+    for (const QString& file : own) {
+        m_otherAssets.removeAll(file);
+    }
 }
 
 void InsertedObject::loadFromJson(const QJsonObject& obj)
@@ -58,6 +104,31 @@ bool InsertedObject::containsPoint(const QPointF& pt) const
     return boundingRect().contains(pt);
 }
 
+void InsertedObject::renderUpright(QPainter& painter, bool withoutText) const
+{
+    // Turning the painter back instead would leave it a rotated one, for which
+    // text is drawn differently.
+    qreal& turned = const_cast<InsertedObject*>(this)->rotation;
+    const qreal was = turned;
+    turned = 0.0;
+    withoutText ? renderWithoutText(painter, 1.0) : render(painter, 1.0);
+    turned = was;
+}
+
+void InsertedObject::copyPictureTo(InsertedObject& copy) const
+{
+    copy.position = position;
+    copy.size = size;
+    copy.visible = visible;
+    copy.rotation = rotation;
+}
+
+quint64 InsertedObject::nextInstance()
+{
+    static std::atomic<quint64> last{0};
+    return ++last;
+}
+
 std::unique_ptr<InsertedObject> InsertedObject::fromJson(const QJsonObject& obj)
 {
     QString objectType = obj["type"].toString();
@@ -80,15 +151,15 @@ std::unique_ptr<InsertedObject> InsertedObject::fromJson(const QJsonObject& obj)
         result = std::make_unique<OcrTextObject>();
     }
     else {
-        // Unknown type - return nullptr
-        // Caller should handle this gracefully (skip unknown objects)
-        return nullptr;
+        if (objectType.isEmpty()) {
+            return nullptr;  // not an object
+        }
+        result = std::make_unique<UnknownObject>(objectType);
     }
     
     // Load common and type-specific data
-    if (result) {
-        result->loadFromJson(obj);
-    }
+    result->loadFromJson(obj);
+    result->keepUnknown(obj);
     
     return result;
 }

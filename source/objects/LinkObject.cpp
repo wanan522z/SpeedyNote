@@ -1,6 +1,11 @@
 #include "LinkObject.h"
+#include "../core/BundleAssets.h"
+#include "../core/UnknownFields.h"
+#include <QCache>
 #include <QPainter>
 #include <QJsonArray>
+
+#include <array>
 
 // Note: Static icon cache moved to function-local statics in ensureIconLoaded()
 // to avoid "Must construct QGuiApplication before QPixmap" crash at startup.
@@ -11,9 +16,11 @@
 
 QJsonObject LinkSlot::toJson() const
 {
-    QJsonObject obj;
+    QJsonObject obj = unknown;
     
     switch (type) {
+        case Type::Unknown:
+            break;
         case Type::Empty:
             obj["type"] = "empty";
             break;
@@ -82,9 +89,17 @@ LinkSlot LinkSlot::fromJson(const QJsonObject& obj)
     } else if (typeStr == "markdown") {
         slot.type = Type::Markdown;
         slot.markdownNoteId = obj["noteId"].toString();
-    } else {
+    } else if (typeStr.isEmpty() || typeStr == "empty") {
         slot.type = Type::Empty;
+    } else {
+        slot.type = Type::Unknown;
+        slot.unknown = obj;
+        return slot;
     }
+    static constexpr const char* kFields[] = {
+        "type", "x", "y", "edgeless", "tileX", "tileY", "pageUuid", "targetObjectId",
+        "targetSlotIndex", "url", "noteId"};
+    slot.unknown = UnknownFields::of(obj, kFields);
     
     return slot;
 }
@@ -131,19 +146,34 @@ void LinkObject::render(QPainter& painter, qreal zoom) const
     painter.drawPixmap(drawPos.toPoint(), icon);
 }
 
-void LinkObject::renderPreview(QPainter& painter) const
+size_t LinkObject::pictureKey() const
 {
-    if (!visible) return;
-    if (!region.isEmpty()) renderRegion(painter, 1.0);
-    if (!shouldShowIcon()) return;
-    static const QImage source(QStringLiteral(":/resources/icons/link_quote.png"));
-    if (source.isNull()) return;
-    QImage tinted = source.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-    QPainter tint(&tinted);
-    tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
-    tint.fillRect(tinted.rect(), iconColor);
-    tint.end();
-    painter.drawImage(iconRect(), tinted, tinted.rect());
+    size_t key = qHashMulti(0, int(region.style), quint64(region.color.rgba64()),
+                            shouldShowIcon(), quint64(iconColor.rgba64()));
+    for (const QRectF& r : region.rects) {
+        key = qHashMulti(key, r.x(), r.y(), r.width(), r.height());
+    }
+    // The badge stands on whole units, the highlight does not
+    const QPointF badge = iconRect().topLeft();
+    const QPointF off = badge.toPoint() - badge;
+    return shouldShowIcon() ? qHashMulti(key, off.x(), off.y()) : key;
+}
+
+QRectF LinkObject::pictureBounds() const
+{
+    return shouldShowIcon() ? boundingRect().united(drawnIconRect()) : boundingRect();
+}
+
+std::unique_ptr<InsertedObject> LinkObject::pictureCopy() const
+{
+    auto copy = std::make_unique<LinkObject>();
+    copyPictureTo(*copy);
+    copy->description = description;
+    copy->descriptionUserEdited = descriptionUserEdited;
+    copy->iconColor = iconColor;
+    copy->region = region;
+    std::copy(std::begin(linkSlots), std::end(linkSlots), std::begin(copy->linkSlots));
+    return copy;
 }
 
 void LinkObject::renderRegion(QPainter& painter, qreal zoom) const
@@ -229,37 +259,31 @@ QPixmap LinkObject::tintedIcon(const QColor& color, qreal size) const
         return m_cachedTintedIcon;
     }
     
-    const QPixmap& baseIcon = iconPixmap();
-    
-    // Scale icon
-    QPixmap scaled = baseIcon.scaled(
-        size, size, 
-        Qt::KeepAspectRatio, 
-        Qt::SmoothTransformation
-    );
-    
-    // Apply color tint - preserve original alpha from icon, use RGB from color
-    // No additional alpha blending - color.alpha() controls overall opacity
-    QImage img = scaled.toImage();
-    for (int y = 0; y < img.height(); y++) {
-        for (int x = 0; x < img.width(); x++) {
-            QColor pixel = img.pixelColor(x, y);
-            if (pixel.alpha() > 0) {
-                // Use tint color RGB, preserve icon's alpha shape
-                int newAlpha = (color.alpha() == 255) 
-                    ? pixel.alpha()  // Full opacity: preserve icon alpha
-                    : (pixel.alpha() * color.alpha() / 255);  // Blend alphas
-                pixel.setRed(color.red());
-                pixel.setGreen(color.green());
-                pixel.setBlue(color.blue());
-                pixel.setAlpha(newAlpha);
-                img.setPixelColor(x, y, pixel);
+    // Links on a page mostly have the same few colours
+    static QCache<QPair<quint64, qreal>, QPixmap> shared(16);
+    const QPair<quint64, qreal> key(quint64(color.rgba64()), size);
+    if (!shared.contains(key)) {
+        QImage img = iconPixmap().toImage().scaled(
+            int(size), int(size), Qt::KeepAspectRatio, Qt::SmoothTransformation)
+            .convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        // The colour's RGB with the icon's alpha; the colour's own alpha
+        // controls the overall opacity.
+        std::array<QRgb, 256> tinted;
+        for (int alpha = 0; alpha < 256; ++alpha) {
+            tinted[size_t(alpha)] = qPremultiply(
+                qRgba(color.red(), color.green(), color.blue(), alpha * color.alpha() / 255));
+        }
+        for (int y = 0; y < img.height(); ++y) {
+            QRgb* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < img.width(); ++x) {
+                line[x] = tinted[size_t(qAlpha(line[x]))];
             }
         }
+        shared.insert(key, new QPixmap(QPixmap::fromImage(img)));
     }
     
     // Update cache
-    m_cachedTintedIcon = QPixmap::fromImage(img);
+    m_cachedTintedIcon = *shared.object(key);
     m_cachedColor = color;
     m_cachedSize = size;
     
@@ -349,15 +373,38 @@ QJsonObject LinkObject::toJson() const
     for (int i = 0; i < SLOT_COUNT; i++) {
         slotsArray.append(linkSlots[i].toJson());
     }
+    for (const auto& slot : m_moreSlots) {
+        slotsArray.append(slot);
+    }
     obj["slots"] = slotsArray;
     
     // Omitted when empty so a standalone link icon serializes exactly as it did
     // before regions existed.
-    if (!region.isEmpty()) {
+    if (!region.isEmpty() || !region.unknown.isEmpty()) {
         obj["region"] = region.toJson();
     }
     
     return obj;
+}
+
+QStringList LinkObject::ownAssets() const
+{
+    QStringList files;
+    for (const LinkSlot& slot : linkSlots) {
+        const QString file = slot.type == LinkSlot::Type::Markdown
+            ? BundleAssets::note(slot.markdownNoteId) : QString();
+        if (!file.isEmpty()) {
+            files.append(file);
+        }
+    }
+    return files;
+}
+
+bool LinkObject::knowsField(const QString& name) const
+{
+    static constexpr const char* kFields[] = {
+        "description", "iconColor", "descriptionUserEdited", "slots", "region"};
+    return UnknownFields::contains(kFields, name) || InsertedObject::knowsField(name);
 }
 
 void LinkObject::loadFromJson(const QJsonObject& obj)
@@ -374,6 +421,10 @@ void LinkObject::loadFromJson(const QJsonObject& obj)
     QJsonArray slotsArray = obj["slots"].toArray();
     for (int i = 0; i < SLOT_COUNT && i < slotsArray.size(); i++) {
         linkSlots[i] = LinkSlot::fromJson(slotsArray[i].toObject());
+    }
+    m_moreSlots = QJsonArray();
+    for (int i = SLOT_COUNT; i < slotsArray.size(); i++) {
+        m_moreSlots.append(slotsArray[i]);
     }
     
     if (obj.contains("region")) {

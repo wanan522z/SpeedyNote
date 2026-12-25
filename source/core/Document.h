@@ -15,13 +15,18 @@
 // DocumentViewport (Phase 1.3).
 // ============================================================================
 
+#include "ContainerFile.h"
 #include "Page.h"
+#include "NotebookUpgrade.h"
+#include "Revision.h"
+#include "UnknownFields.h"
 #include "../pdf/PdfProvider.h"
 #include "../ui/sidebars/LinkOutlineEntry.h"
 
 #include <QCoreApplication>  // For translate() in displayName()
 #include <QString>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QColor>
 #include <QUuid>
 #include <QJsonObject>
@@ -36,14 +41,17 @@
 #include <QThreadPool>
 #include <QSet>
 #include <QHash>
+#include <QMap>
 #include <QVector>
 #include <QStringList>
+#include <functional>
 #include <vector>
 #include <map>
 #include <set>
 #include <memory>
-#include <functional>
+#include <optional>
 
+class BundleSave;
 class ImageObject;
 
 // ============================================================================
@@ -66,12 +74,13 @@ struct LayerDefinition {
     bool visible = true;            ///< Whether layer is rendered
     qreal opacity = 1.0;            ///< Layer opacity (0.0 to 1.0)
     bool locked = false;            ///< If true, layer cannot be edited
+    QJsonObject unknown;            ///< What a newer version stored with it
     
     /**
      * @brief Serialize to JSON.
      */
     QJsonObject toJson() const {
-        QJsonObject obj;
+        QJsonObject obj = unknown;
         obj["id"] = id;
         obj["name"] = name;
         obj["visible"] = visible;
@@ -90,6 +99,8 @@ struct LayerDefinition {
         def.visible = obj["visible"].toBool(true);
         def.opacity = obj["opacity"].toDouble(1.0);
         def.locked = obj["locked"].toBool(false);
+        static constexpr const char* kFields[] = {"id", "name", "visible", "opacity", "locked"};
+        def.unknown = UnknownFields::of(obj, kFields);
         
         // Generate UUID if missing (for backwards compatibility)
         if (def.id.isEmpty()) {
@@ -131,6 +142,7 @@ struct PdfSource {
     QHash<int,int> pageMap;     ///< Original PDF page -> bundled-file page (when bundled)
     bool primary = false;       ///< True for the document's own base PDF (never bundled/minified,
                                 ///< mirrored to legacy pdf_path). Imported sources are non-primary.
+    QJsonObject unknown;        ///< What a newer version stored with it
 };
 
 enum class PdfSourceHealthStatus {
@@ -195,21 +207,6 @@ struct PageImportResult {
  */
 class Document {
 public:
-    // ===== Bundle Format Version =====
-    
-    /**
-     * @brief Current bundle format version.
-     * 
-     * Increment this when making breaking changes to the bundle structure.
-     * Used for forward compatibility checks - if a bundle was created with
-     * a newer version of SpeedyNote, we warn the user.
-     * 
-     * Version history:
-     * - 1: Initial .snb bundle format (2026-01)
-     * - 2: Added pdf_relative_path for portable .snbx packages (2026-01)
-     */
-    static constexpr int BUNDLE_FORMAT_VERSION = 3;
-    
     // ===== Document Mode =====
     
     /**
@@ -226,7 +223,6 @@ public:
     QString author;                     ///< Optional author field
     QDateTime created;                  ///< Creation timestamp
     QDateTime lastModified;             ///< Last modification timestamp
-    // NOTE: formatVersion removed - use BUNDLE_FORMAT_VERSION constant instead
     
     // ===== Document Mode =====
     Mode mode = Mode::Paged;            ///< Layout mode
@@ -255,21 +251,17 @@ public:
 
     // ===== State =====
     bool modified = false;              ///< True if document has unsaved changes
-    int lastAccessedPage = 0;           ///< Fallback if no saved page UUID is available
-
     struct ViewState {
-        qreal zoom = 0.0;               ///< Zero means no saved zoom (legacy/new notebook)
+        qreal zoom = 0.0;
         bool horizontal = false;
         bool autoColumns = false;
         QString pageUuid;
-        QPointF pageCenterOffset;        ///< Viewport center relative to the anchor page origin
+        QPointF pageCenterOffset;
     };
     ViewState viewState;
-    QString preferredSidebarPanel;      ///< Stable panel identifier, not its tab index
-    bool ocrConfidencePreferred = false; ///< View choice, independent of OCR engine capability
-
-    /// Update only reading-state keys on disk, without saving pending notebook edits.
-    bool saveViewStateToBundle() const;
+    QString preferredSidebarPanel;
+    bool ocrConfidencePreferred = false;
+    int lastAccessedPage = 0;           ///< Last viewed page index (for restoring position)
     
     // ===== Constructors & Rule of Five =====
     
@@ -321,8 +313,46 @@ public:
     /**
      * @brief Mark the document as modified.
      */
-    void markModified() { modified = true; lastModified = QDateTime::currentDateTime(); ++m_contentRevision; }
-    quint64 contentRevision() const { return m_contentRevision; }
+    void markModified()
+    {
+        if (!isReadOnly()) {
+            modified = true;
+            lastModified = QDateTime::currentDateTime();
+        }
+    }
+    
+    // ===== Reading only =====
+    
+    enum class ReadOnly {
+        No,
+        NewerVersion,  ///< A newer SpeedyNote says that changes by this one would do harm
+        OldCopy,       ///< Kept for SpeedyNote 1.x, see NotebookUpgrade
+        NoPermission,  ///< The folder can't be written to
+    };
+    /// Why nothing can be changed. It can be saved at another place, which makes a
+    /// notebook that can be changed (not with NewerVersion).
+    ReadOnly readOnly() const { return m_readOnly; }
+    bool isReadOnly() const { return m_readOnly != ReadOnly::No; }
+    
+    // ===== Upgrade to format 4 (see NotebookUpgrade) =====
+    
+    /// It is in the format of 1.x. The next save changes that.
+    bool isOldFormat() const { return m_oldFormat; }
+    /// Before the next save, a copy for 1.x has to be made.
+    bool needsOldCopy() const { return m_oldFormat && !m_oldCopy.done() && !m_upgradeWithoutCopy; }
+    /// Makes the copy, unless there is one. saveBundle() does it if nobody else did,
+    /// and changes nothing without it.
+    bool makeOldCopy(NotebookUpgrade::Progress* progress = nullptr);
+    /// How that went, also after the upgrade.
+    const NotebookUpgrade::Result& oldCopy() const { return m_oldCopy; }
+    /// The user doesn't want one, or there is no space for it.
+    void setUpgradeWithoutCopy() { m_upgradeWithoutCopy = true; }
+    /// Writes what has changed, but leaves the notebook as it is: if the app doesn't
+    /// come back, it is recovered like after a crash. For when nobody can be asked.
+    bool saveWithoutUpgrade();
+    
+    /// document.json was found next to notebook.json and got this name. Empty if not.
+    QString setAsideFile() const { return m_setAsideFile; }
     
     /**
      * @brief Clear the modified flag.
@@ -374,7 +404,6 @@ public:
      * @return Pointer to tile, or nullptr if tile doesn't exist.
      */
     Page* getTile(int tx, int ty) const;
-    const Page* loadedTile(TileCoord coord) const; ///< Lookup without loading tile JSON.
     
     /**
      * @brief Get or create a tile at the given coordinate.
@@ -522,6 +551,17 @@ public:
      * Phase M.1: Used for storing markdown note files.
      */
     QString notesPath() const;
+    
+    /**
+     * @brief Takes in a file that an object, coming from elsewhere, uses.
+     * @param file As in BundleAssets. If there is one of that name, it is the same.
+     * @param source Where to copy it from, unless @p data is what is in it.
+     * @return False if it couldn't be read or written.
+     * 
+     * A notebook without a folder keeps it in memory until it is saved.
+     */
+    bool takeAsset(const QString& file, const QString& source,
+                   const std::optional<QByteArray>& data = {});
     
     /**
      * @brief Delete a markdown note file from the notes directory.
@@ -672,14 +712,6 @@ public:
     bool savePageOcr(const QString& uuid, const Page* page);
     
     /**
-     * @brief Load OCR data for a page from its .ocr.json sidecar file.
-     * @param page Page to populate with OCR data.
-     * @param uuid Page UUID (used to construct the file path).
-     * @return True if loaded, false if file doesn't exist or parse error.
-     */
-    bool loadPageOcr(Page* page, const QString& uuid) const;
-    
-    /**
      * @brief Save OCR data for an edgeless tile to its .ocr.json sidecar file.
      * @param coord Tile coordinate.
      * @return True if saved.
@@ -687,16 +719,14 @@ public:
     bool saveTileOcr(TileCoord coord);
     
     /**
-     * @brief Load OCR data for an edgeless tile from its .ocr.json sidecar file.
-     * @param tile Tile Page to populate.
-     * @param coord Tile coordinate.
-     * @return True if loaded.
+     * @brief Set a page's or tile's OCR data from its parsed sidecar file.
+     * @param root The sidecar's JSON; empty leaves the page as it is.
      */
-    bool loadTileOcr(Page* tile, TileCoord coord) const;
+    static void applyOcrSidecar(Page* page, const QJsonObject& root);
     
     /**
      * @brief Create OcrTextObjects on a page from its ocrTextBlocks.
-     * Called after loadPageOcr/loadTileOcr to materialize the derived cache.
+     * Called after applyOcrSidecar to materialize the derived cache.
      * Objects are created with visible = false (Show Text defaults to OFF).
      */
     void materializeOcrTextObjects(Page* page) const;
@@ -810,9 +840,41 @@ public:
     /**
      * @brief Load a document from a bundle (tiles lazy-loaded).
      * @param path Path to the .snb directory.
+     * @param error Gets a text for the user.
      * @return Loaded document, or nullptr on error.
      */
-    static std::unique_ptr<Document> loadBundle(const QString& path);
+    static std::unique_ptr<Document> loadBundle(const QString& path, QString* error = nullptr);
+    
+    /**
+     * @brief Keeps where the user is, and where the PDFs are, on this device.
+     *
+     * Not a change to the notebook (see DeviceStore). saveBundle() does it too.
+     */
+    bool saveView();
+    
+    /// In the temporary folder until the user saves it. Nothing is kept about it.
+    void setTemporary(bool temporary) { m_temporary = temporary; }
+    
+#ifdef SPEEDYNOTE_DEBUG
+    /// Tests compare the main file with the document whenever a save leaves it out.
+    static inline bool checkMainFile = false;
+#endif
+    
+    /**
+     * @brief Makes a copied notebook one of its own.
+     * @param path The copy, not open anywhere.
+     * @param name Its new name; empty keeps it.
+     *
+     * Two notebooks with one id are taken for the same: opening one would show
+     * the other, and then save it into the wrong folder.
+     */
+    static bool giveNewId(const QString& path, const QString& name = QString());
+    
+    /// Copies the notebook at @p path to the new folder @p copy, with its own id.
+    static bool duplicate(const QString& path, const QString& copy, const QString& name);
+
+    /// Changes the name of a notebook that is not open. Its folder keeps its own.
+    static bool rename(const QString& path, const QString& name);
     
     /**
      * @brief Peek at a bundle's document ID without fully loading it.
@@ -960,11 +1022,6 @@ public:
     void setEdgelessActiveLayerIndex(int index);
     
     /**
-     * @brief Check if the edgeless manifest has unsaved changes.
-     */
-    bool isEdgelessManifestDirty() const { return m_edgelessManifestDirty; }
-    
-    /**
      * @brief Get all layer definitions (read-only).
      * @return Const reference to the layer definitions vector.
      */
@@ -1033,17 +1090,17 @@ public:
     
     /**
      * @brief Get the relative path to the PDF file.
-     * @return Relative path (from document.json location), or empty if not set.
+     * @return Relative path (from the notebook's folder), or empty if not set.
      * 
      * Phase SHARE: Used for portable .snbx packages. When importing, if the
      * absolute path fails, the relative path is tried. Relative paths are
-     * calculated from the document.json file location.
+     * calculated from the notebook's folder.
      */
     QString pdfRelativePath() const { const PdfSource* s = primarySource(); return s ? s->relativePath : QString(); }
     
     /**
      * @brief Set the relative path to the primary PDF file.
-     * @param path Relative path from document.json location.
+     * @param path Relative path from the notebook's folder.
      */
     void setPdfRelativePath(const QString& path) { if (PdfSource* s = primarySource()) s->relativePath = path; }
     
@@ -1325,7 +1382,8 @@ public:
 
     /**
      * @brief Drop PDF sources no page references anymore (Plan A2 / Q7.2).
-     * @return Number of sources removed.
+     * @return The bundled PDFs of the removed sources, relative to the bundle.
+     *         To be deleted once the save that no longer lists them is complete.
      *
      * Removes each source returned by unreferencedSourceIds() from the registry
      * and closes its cached provider. When the primary becomes unreferenced and
@@ -1333,7 +1391,7 @@ public:
      * automatically on the next toJson() (it mirrors the surviving primary, or
      * writes an empty path when no source remains). Called during saveBundle().
      */
-    int pruneUnreferencedSources();
+    QStringList pruneUnreferencedSources();
 
     /**
      * @brief Translate a page's ORIGINAL PDF page number to the index its provider
@@ -1418,6 +1476,16 @@ public:
      * imported at runtime. Used by multi-source export and search.
      */
     bool pdfBindingForNotebookPage(int notebookPageIndex, QString& outSourceId, int& outPdfPage) const;
+
+    /**
+     * @brief Like pdfBindingForNotebookPage(), but never loads the page.
+     *
+     * A page in memory answers from its live fields; any other page from the
+     * manifest maps (the same ones loading a pristine PDF page reads). Use it
+     * to walk every page of a large notebook (search snapshots) without
+     * loading each page, and its images, from disk.
+     */
+    bool pdfBindingWithoutLoading(int notebookPageIndex, QString& outSourceId, int& outPdfPage) const;
 
     /**
      * @brief Find the notebook page displaying a given source's original PDF page.
@@ -1553,17 +1621,6 @@ public:
      * @return True if page is loaded, false if on disk or invalid index.
      */
     bool isPageLoaded(int index) const;
-
-    // Metadata-only preview access. Neither accessor can load a page or open a PDF.
-    // A shared-document split view can invalidate a speculative image made by
-    // another viewport, including after the affected page is saved/evicted.
-    quint64 pageRenderRevision(const QString& uuid) const;
-    void invalidatePageRenders() { m_allPageRenderRevision = ++m_nextPageRenderRevision; }
-    QSizeF storedPageSize(int index) const;
-    const Page* loadedPage(int index) const;
-    QPair<QString, int> storedPdfPage(int index) const;
-    static std::unique_ptr<PdfProvider> openPdfForAdjacentRender(
-        const PdfSource& source, const QString& bundlePath, bool& bundled);
     
     /**
      * @brief Get indices of all currently loaded pages.
@@ -1573,6 +1630,7 @@ public:
      * avoiding O(n) iterations through potentially thousands of pages.
      */
     QVector<int> loadedPageIndices() const;
+    int loadedPageCount() const { return int(m_loadedPages.size()); }
     
     /**
      * @brief Get the UUID of a page by index.
@@ -1633,6 +1691,58 @@ public:
      * Loads from pages/{uuid}.json file.
      */
     bool loadPageFromDisk(int index) const;
+    
+    // ===== Loading in the background (R4 Task 4.1) =====
+    
+    enum class Adoption {
+        Loaded,
+        Outdated,  ///< In memory by now, gone, or the bundle was written since: ask again
+        Failed,    ///< As the synchronous load would have; see pageReadable()
+    };
+    
+    /// What ContainerFile::read() needs, on any thread.
+    ContainerRequest pageRequest(int index) const;
+    ContainerRequest tileRequest(TileCoord coord) const;
+    
+    /**
+     * @brief Take in a page or tile read elsewhere.
+     *
+     * Never replaces content in memory, nor brings back an old state of it:
+     * anything edited since the request was in memory, and has either stayed
+     * there or was written, which counts.
+     */
+    Adoption adopt(const ContainerRequest& request, ContainerFile&& file);
+    
+    /// Whether page() would read a file now. False for loaded pages and for PDF
+    /// pages nothing was added to, which are made from the manifest.
+    bool pageNeedsFile(int index) const;
+    
+    // ===== Files that could not be read =====
+    
+    static constexpr int kUnreadRetryMs = 3000;
+    
+    enum class Readable {
+        Yes,
+        Missing,  ///< Listed, but there is no file. A sync program may deliver it.
+        No,       ///< Damaged, or in use by another program
+    };
+    /// What the last attempt to load it came to. Another one is made after a while.
+    Readable pageReadable(int index) const;
+    Readable tileReadable(TileCoord coord) const;
+    
+    /// Pages whose files were found but not listed, after a crash. loadBundle()
+    /// adds them at the end.
+    int recoveredPageCount() const { return m_recoveredPages; }
+
+    /// Puts back the files written since the last save (pages and tiles are also
+    /// written when they leave memory). Only for closing without saving: what is
+    /// in memory stays as it is.
+    void discardUnsaved();
+    /// Holds the last saved version of those files until the next save.
+    static constexpr const char* kUnsavedFolder = ".unsaved";
+    
+    /// Whether the page shows a PDF page, without loading it.
+    bool isPdfPageAt(int index) const;
     
     /**
      * @brief Save a single page to disk.
@@ -1946,7 +2056,7 @@ public:
     static Mode stringToMode(const QString& str);
     
 private:
-    void writeViewState(QJsonObject& manifest) const;
+    friend class FutureNotebookTests;
     struct PendingImageWrite {
         QString objectId;
         QString fullPath;
@@ -2001,9 +2111,6 @@ private:
         bool drifted = false;  ///< Accepted despite failing identity verification
     };
     PdfSourceOpenResult openBestPdfSourceCandidate(const PdfSource& source) const;
-    static PdfSourceOpenResult openBestPdfSourceCandidate(
-        const PdfSource& source, const QString& bundlePath,
-        const std::function<int()>& maxOriginalPage);
     /// Record a source's original page count once it is known. A refinement of
     /// cached knowledge rather than a user edit, so it does not mark the
     /// document modified; it persists only if the document is saved anyway.
@@ -2030,10 +2137,10 @@ private:
     QJsonObject regeneratePageIds(const QJsonObject& pageJson,
                                   QHash<QString, QString>& pageMap,
                                   QHash<QString, QString>& objMap) const;
-    /// Copy every image asset referenced by @p pageJson from @p srcDoc's assets
-    /// store into this document's assets store (skips assets already present;
-    /// content-hash filenames make this inherently deduped).
-    void copyImageAssets(Document* srcDoc, const QJsonObject& pageJson) const;
+    /// Files that no version up to this one has in a notebook, relative to it.
+    static QStringList unknownFiles(const QString& path);
+    /// Copy the files @p pageJson uses (see BundleAssets) from @p srcDoc.
+    void copyAssets(const Document& srcDoc, const QJsonObject& pageJson);
     /// Resolve @p srcDoc's source (@p originSourceId, empty = origin primary) into
     /// a source id in THIS document's registry: dedup by identity hash+size (path
     /// fallback when hash is empty), else register a new external source pointing
@@ -2045,11 +2152,6 @@ private:
     /// in this document (via ensureImportedPdfSourceId) so the copied page renders
     /// in the destination. pdfPageNumber is left unchanged (Plan B-pdf).
     void remapImportedPdfSource(QJsonObject& pageJson, Document* srcDoc);
-    /// Copy every markdown note referenced by a LinkObject markdown slot in
-    /// @p pageJson from @p srcDoc's notes store into this document's notes store
-    /// (skips notes already present; note ids are stable UUIDs so no repoint is
-    /// needed) (Plan B-links).
-    void copyMarkdownNotes(Document* srcDoc, const QJsonObject& pageJson) const;
     /// Remap LinkObject position-slot targets in @p pageJson: targets inside the
     /// copied set (present in @p pageUuidMap) are repointed to the new page uuid;
     /// out-of-set or edgeless targets are made inert (slot emptied) while keeping
@@ -2069,6 +2171,17 @@ private:
     /// Key: page UUID, Value: page size (width, height).
     std::map<QString, QSizeF> m_pageMetadata;
     
+    /// What a newer version stored with these. Kept for deleted pages too, as
+    /// they may come back.
+    QHash<QString, QJsonObject> m_pageMetadataUnknown;
+    
+    /// The same for the notebook itself and its default background.
+    QJsonObject m_unknown;
+    QJsonObject m_backgroundUnknown;
+    
+    /// Files taken in while the notebook had no folder yet, see takeAsset().
+    QHash<QString, QByteArray> m_waitingAssets;
+    
     /// PDF page index for each page (for pristine PDF page synthesis).
     /// Key: page UUID, Value: PDF page index (0-based).
     /// Only contains entries for pages with PDF backgrounds.
@@ -2082,9 +2195,6 @@ private:
     
     /// Currently loaded pages. Key: page UUID, Value: Page object.
     /// Mutable for lazy loading in const methods like page().
-    quint64 m_nextPageRenderRevision = 0;
-    quint64 m_allPageRenderRevision = 0;
-    QHash<QString, quint64> m_pageRenderRevisions;
     mutable std::map<QString, std::unique_ptr<Page>> m_loadedPages;
     
     /// Pages that have been modified since last save.
@@ -2105,7 +2215,7 @@ private:
     
     // ===== Tile Persistence (Phase E5) =====
     QString m_bundlePath;                           ///< Path to .snb bundle directory
-    quint64 m_contentRevision = 0; ///< Invalidates transient edgeless backing images.
+    quint64 m_bundleWrites = 0;                     ///< Changes with every write to it, see adopt()
     mutable std::set<TileCoord> m_tileIndex;        ///< All tile coords that exist on disk (mutable for lazy-load failure cleanup)
     mutable std::set<TileCoord> m_dirtyTiles;       ///< Tiles modified since last save
     std::set<TileCoord> m_deletedTiles;             ///< Tiles to delete from disk on next save
@@ -2136,9 +2246,6 @@ private:
     
     /// Active layer index for edgeless mode (global across all tiles).
     int m_edgelessActiveLayerIndex = 0;
-    
-    /// True if layer manifest has unsaved changes (need to save document.json).
-    bool m_edgelessManifestDirty = false;
     
     // ===== Edgeless Position History (Phase 4) =====
     /// Last viewport center position in document coordinates.
@@ -2173,6 +2280,104 @@ private:
      * May be slow with many evicted tiles, but ensures data consistency.
      */
     void loadAllEvictedTiles();
+    
+    /// Second half of loading (see ContainerFile): puts the container in memory.
+    bool adoptPage(int index, ContainerFile&& file) const;
+    bool adoptTile(TileCoord coord, ContainerFile&& file) const;
+    std::unique_ptr<Page> tileFromFile(ContainerFile&& file) const;
+
+    // ===== Saving =====
+    /// Before any write to the bundle: images are there, no unfinished save.
+    bool prepareToWrite();
+    bool writeBundleFile(const QString& file, const QByteArray& data) const;
+    /// Writes all modified pages or tiles in memory, together.
+    bool saveDirtyContainers();
+    void keepSavedVersion(const QString& stem);
+    void restoreSavedVersions(const QString& bundlePath);
+    QHash<QString, bool> m_savedVersions;  ///< File in the bundle, whether it existed
+    bool m_discarded = false;
+    /// Both count as a change of the page (Page::noteChange). @p forOldFormat: the
+    /// notebook isn't upgraded yet, so 1.x has to understand the file as well.
+    QByteArray pageData(Page* page, bool forOldFormat) const;
+    QByteArray tileData(TileCoord coord, bool forOldFormat) const;
+    static QByteArray ocrData(const Page* page);  ///< Empty without OCR results
+    bool saveOcr(const QString& stem, const Page* page);
+    bool addPageTo(BundleSave& save, const QString& uuid, Page* page, bool forOldFormat = false) const;
+    bool addTileTo(BundleSave& save, TileCoord coord, const QString& oldBundlePath,
+                   bool forOldFormat = false);
+    static bool addOcrTo(BundleSave& save, const QString& stem, const Page* page);
+    static bool copyContainer(BundleSave& save, const QString& oldBundlePath, const QString& stem);
+    static void removeContainer(BundleSave& save, const QString& stem);
+    void removeContainersOfOthers(BundleSave& save, const std::set<TileCoord>& tiles) const;
+    void tileWasSaved(TileCoord coord);
+
+    // ===== The main file (see NotebookFile) =====
+    /// The whole file. toJson() is the part without the lists.
+    QJsonObject mainFile(const std::set<TileCoord>& tiles);
+    void readLists(const QJsonObject& json);
+#ifdef SPEEDYNOTE_DEBUG
+    bool mainFileIsCurrent(const QString& path);
+#endif
+    /// The list of pages or tiles isn't as in the file. Everything else in there is
+    /// compared with m_writtenHeader instead.
+    mutable bool m_listChanged = true;
+    QJsonObject m_writtenHeader;
+    Revision m_revision;
+    QJsonObject m_deletedUnknown;
+    QHash<QString, QJsonObject> m_tileUnknown;  ///< Like m_pageMetadataUnknown, by tileKey()
+    void notePageSize(const QString& uuid, const QSizeF& size);
+    
+    /// Deleted pages, tiles and layers, by id, as they are in the file. So that a
+    /// device that still has them doesn't take them for new.
+    QMap<QString, QJsonObject> m_gonePages;
+    QMap<QString, QJsonObject> m_goneTiles;
+    QMap<QString, QJsonObject> m_goneLayers;
+    static void noteDeleted(QMap<QString, QJsonObject>& gone, const QString& id);
+    void noteLayerDeleted(int index, const QString& into = QString());
+    
+    bool m_oldFormat = false;
+    NotebookUpgrade::Result m_oldCopy;
+    bool m_upgradeWithoutCopy = false;
+    QString m_setAsideFile;
+    ReadOnly m_readOnly = ReadOnly::No;
+    static ReadOnly readOnlyReason(const QString& path, bool mayEdit);
+    
+    /// The layers as they were in format 3, lowest first: tiles that weren't changed
+    /// since then name them by number.
+    QStringList m_oldLayerOrder;
+    int edgelessLayerIndex(const QString& id) const;
+    void tieToEdgelessLayer(const Page& tile, InsertedObject& object, const QJsonObject& json) const;
+    
+    // ===== What stays on this device (see DeviceStore) =====
+    QJsonObject viewToJson() const;
+    void readView(const QJsonObject& view);
+    QJsonObject m_savedView;
+    QJsonObject m_viewUnknown;
+    bool m_temporary = false;
+
+    // ===== Files that could not be read, or that no list mentions =====
+    struct Unread {
+        QDeadlineTimer retry;
+        bool missing = false;
+    };
+        /// By page UUID or tileKey(). They stay in the page order or tile index.
+    mutable QHash<QString, Unread> m_unread;
+    static QString tileKey(TileCoord coord);
+    static bool coordOfKey(QStringView key, TileCoord& coord);
+    void noteUnread(const QString& key, const ContainerFile& file) const;
+    bool failedLately(const QString& key) const;
+    /// Before a tile made while its file was unreadable replaces that file.
+    bool takeInUnreadTile(TileCoord coord, const QString& oldBundlePath);
+    static bool changeMainFile(const QString& path,
+                               const std::function<void(QJsonObject& json, bool old)>& change);
+    void takeInUnlistedFiles();
+    void setAsideOldMainFile();
+    /// Whether the file is of a page or tile from before it was deleted.
+    static bool deletedSince(const QMap<QString, QJsonObject>& gone, const QString& id,
+                             const QFileInfo& file, const QJsonObject& json);
+    /// Page files newer than the list that does not mention them, oldest first.
+    static QFileInfoList unlistedPages(const QString& path, const QSet<QString>& listed);
+    int m_recoveredPages = 0;
     
     /**
      * @brief Create a new page with document defaults applied.

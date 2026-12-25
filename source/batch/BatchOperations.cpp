@@ -335,18 +335,20 @@ BatchResult exportSnbxBatch(const QStringList& bundlePaths,
         }
         
         // Load document from bundle
-        std::unique_ptr<Document> doc = Document::loadBundle(bundlePath);
+        QString loadError;
+        std::unique_ptr<Document> doc = Document::loadBundle(bundlePath, &loadError);
         if (!doc) {
             fr.status = FileStatus::Error;
-            fr.message = QObject::tr("Failed to load document");
+            fr.message = loadError;
             result.errorCount++;
             emitResult(i, fr);
             continue;
         }
         
         // Plan B2: materialize imported PDF sources into bundled mini-PDFs before the
-        // recursive zip so the exported .snbx is self-contained.
-        if (doc->needsMaterialization()
+        // recursive zip so the exported .snbx is self-contained. Exporting is no
+        // reason to upgrade a notebook of 1.x: there, the exporter uses a copy.
+        if (doc->needsMaterialization() && !doc->isOldFormat() && !doc->isReadOnly()
             && !doc->saveBundle(bundlePath, /*finalize=*/true)) {
             fr.status = FileStatus::Error;
             fr.message = QObject::tr("PDF sources could not be finalized");
@@ -520,10 +522,11 @@ BatchResult exportPdfBatch(const QStringList& bundlePaths,
         }
         
         // Load document from bundle
-        std::unique_ptr<Document> doc = Document::loadBundle(bundlePath);
+        QString loadError;
+        std::unique_ptr<Document> doc = Document::loadBundle(bundlePath, &loadError);
         if (!doc) {
             fr.status = FileStatus::Error;
-            fr.message = QObject::tr("Failed to load document");
+            fr.message = loadError;
             result.errorCount++;
             emitResult(i, fr);
             continue;
@@ -593,6 +596,7 @@ BatchResult exportPdfBatch(const QStringList& bundlePaths,
             fr.status = FileStatus::Success;
             fr.outputSize = exportResult.fileSizeBytes;
             fr.pagesProcessed = exportResult.pagesExported;
+            fr.message = exportResult.note();
             result.successCount++;
             result.totalOutputSize += exportResult.fileSizeBytes;
         } else {

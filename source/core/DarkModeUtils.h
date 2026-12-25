@@ -27,7 +27,9 @@ namespace DarkModeUtils {
  * completely untouched, so that photos and screenshots embedded in PDFs
  * are not colour-mangled.
  *
- * @param image         Must be Format_ARGB32 or similar; converted if needed.
+ * @param image         Format_ARGB32 and Format_RGB32 are processed in place
+ *                      (RGB32 stays RGB32, alpha is preserved); any other
+ *                      format is converted to Format_ARGB32 first.
  * @param imageRegions  Bounding rectangles of raster images (pixel coords).
  *                      Pass an empty vector to apply inversion everywhere.
  */
@@ -48,6 +50,9 @@ QColor invertColorLightness(const QColor& color);
  * dark strokes are not lightened.
  */
 QColor darkenColorForExport(const QColor& color);
+
+/// The same the other way round, for what lies behind text: dark becomes light.
+QColor lightenColorForExport(const QColor& color);
 
 /**
  * @brief Neutral gray accent for a PDF source group (OUT1 multi-source outline).

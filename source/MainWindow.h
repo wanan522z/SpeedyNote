@@ -233,13 +233,15 @@ public:
      * @param documentId The document's UUID.
      * @param discardChanges If true, close without saving (for delete operations).
      *                       If false (default), save first if modified.
+     * @param bundlePath Its folder, to tell it from a copy with the same id.
      * @return True if the document was closed (or wasn't open), false if user cancelled save.
      * 
      * Used when a document needs to be closed before an external operation:
      * - Rename: discardChanges=false (save first, then rename)
      * - Delete: discardChanges=true (just close, file will be deleted anyway)
      */
-    bool closeDocumentById(const QString& documentId, bool discardChanges = false);
+    bool closeDocumentById(const QString& documentId, bool discardChanges = false,
+                           const QString& bundlePath = QString());
     
     /**
      * @brief Show PDF open dialog and open selected PDF in a new tab.
@@ -349,6 +351,7 @@ public:
 protected:
     void resizeEvent(QResizeEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    void showCanvasCrashNotice();
     void keyPressEvent(QKeyEvent *event) override;  // New: Handle keyboard shortcuts
     void keyReleaseEvent(QKeyEvent *event) override; // Track Ctrl key release for trackpad pinch-zoom detection
     void focusInEvent(QFocusEvent *event) override;  // MAC.1: track active MainWindow
@@ -499,6 +502,8 @@ private slots:
     void updateWindowTitle();
 
 private:
+    /// Whether @p doc is the notebook in @p bundlePath, which has that id.
+    bool isOpenAs(const Document* doc, const QString& documentId, const QString& bundlePath) const;
 
     /**
      * @brief Convenience accessor for the active pane's TabManager.
@@ -514,7 +519,15 @@ private:
     void captureSidebarPanel(Document* doc);
     void restoreSidebarPanel(const Document* doc);
     void syncDocumentPosition(Document* doc, DocumentViewport* vp);
-    void syncAllDocumentPositions();
+    
+    /// Keeps on this device where the user is in the notebook (Document::saveView).
+    void keepPosition(Document* doc, DocumentViewport* vp);
+    void keepAllPositions();
+
+    /// After a save that failed: says so, unless the user called it off.
+    void reportFailedSave(const QString& text);
+    /// Greys out what would change the current notebook if that can only be read.
+    void updateReadOnlyUi();
 
     /**
      * @brief Commit any open inline text edit across every tab.
@@ -525,8 +538,7 @@ private:
      */
     void commitAllInlineTextEdits();
 
-    void autosavePositionOnlyChange(Document* doc, DocumentViewport* vp);
-
+    
     /**
      * @brief Save a new document with dialog prompt (Android-aware).
      * @param doc The document to save.

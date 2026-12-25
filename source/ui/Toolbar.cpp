@@ -399,7 +399,6 @@ void Toolbar::setTouchGestureMode(int mode)
 void Toolbar::updateTheme(bool darkMode)
 {
     QPalette sysPalette = QGuiApplication::palette();
-    setAutoFillBackground(true);
     QPalette pal = palette();
     pal.setColor(QPalette::Window, sysPalette.color(QPalette::Window));
     setPalette(pal);

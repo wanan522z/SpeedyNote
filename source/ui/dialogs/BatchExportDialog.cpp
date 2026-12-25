@@ -2,6 +2,7 @@
 
 #include "DialogSizing.h"
 #include "../../batch/BatchOperations.h"
+#include "../../core/NotebookFile.h"
 #include "../../platform/DocumentsDirectory.h"
 
 #include <QApplication>
@@ -28,8 +29,6 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QVBoxLayout>
-#include <QJsonDocument>
-#include <QJsonObject>
 
 BatchExportDialog::BatchExportDialog(const QStringList& bundlePaths,
                                      QWidget* parent,
@@ -74,16 +73,10 @@ BatchExportDialog::BatchExportDialog(const QStringList& bundlePaths,
 void BatchExportDialog::filterEdgelessNotebooks()
 {
     for (const QString& bundlePath : m_bundlePaths) {
-        QFile file(QDir(bundlePath).absoluteFilePath(QStringLiteral("document.json")));
-        bool edgeless = false;
-        QString name;
-        if (file.open(QIODevice::ReadOnly)) {
-            const QJsonDocument json = QJsonDocument::fromJson(file.readAll());
-            const auto metadata = json.object();
-            name = metadata.value(QStringLiteral("name")).toString();
-            edgeless = metadata.value(QStringLiteral("mode")).toString() == QStringLiteral("edgeless");
-        }
-        if (name.trimmed().isEmpty()) name = QFileInfo(bundlePath).completeBaseName();
+        const auto notebook = NotebookFile::read(bundlePath);
+        const bool edgeless = notebook.isEdgeless();
+        const QString name = notebook.name().trimmed().isEmpty()
+            ? QFileInfo(bundlePath).completeBaseName() : notebook.name();
         m_outputNames.insert(bundlePath, BatchOps::defaultExportName(name));
         (edgeless ? m_skippedPdfBundles : m_validPdfBundles).append(bundlePath);
     }

@@ -5,6 +5,8 @@
 // ============================================================================
 
 #include "ImageObject.h"
+#include "../core/BundleAssets.h"
+#include "../core/UnknownFields.h"
 #include <QFileInfo>
 #include <QDir>
 #include <QCryptographicHash>
@@ -183,6 +185,29 @@ void ImageObject::render(QPainter& painter, qreal zoom) const
     }
 }
 
+size_t ImageObject::pictureKey() const
+{
+    // An image is stretched into the size, the sign for a missing one is not
+    return cachedPixmap.isNull()
+        ? qHashMulti(0, size.width(), size.height(), imagePath.isEmpty())
+        : qHash(cachedPixmap.cacheKey());
+}
+
+QRectF ImageObject::pictureBounds() const
+{
+    // The sign for a missing image has a frame, half of it outside
+    const qreal frame = cachedPixmap.isNull() ? 1.0 : 0.0;
+    return boundingRect().adjusted(-frame, -frame, frame, frame);
+}
+
+std::unique_ptr<InsertedObject> ImageObject::pictureCopy() const
+{
+    auto copy = std::make_unique<ImageObject>(imagePath);
+    copyPictureTo(*copy);
+    copy->cachedPixmap = cachedPixmap;
+    return copy;
+}
+
 QJsonObject ImageObject::toJson() const
 {
     return toJsonImpl(true);
@@ -197,6 +222,11 @@ QJsonObject ImageObject::toJsonImpl(bool includeRecoveryData) const
 {
     // Start with base class serialization
     QJsonObject obj = InsertedObject::toJson();
+    
+    if (!cachedPixmap.isNull()) {
+        obj.remove(QStringLiteral("embeddedImageData"));  // of a picture it no longer has
+        obj.remove(QStringLiteral("embeddedImageFormat"));
+    }
     
     // Add image-specific properties
     obj["imagePath"] = imagePath;
@@ -229,6 +259,20 @@ QJsonObject ImageObject::toJsonImpl(bool includeRecoveryData) const
     return obj;
 }
 
+QStringList ImageObject::ownAssets() const
+{
+    const QString file = BundleAssets::image(imagePath);
+    return file.isEmpty() ? QStringList() : QStringList{file};
+}
+
+bool ImageObject::knowsField(const QString& name) const
+{
+    static constexpr const char* kFields[] = {
+        "imagePath", "imageHash", "maintainAspectRatio", "originalAspectRatio",
+        "embeddedImageData", "embeddedImageFormat"};
+    return UnknownFields::contains(kFields, name) || InsertedObject::knowsField(name);
+}
+
 void ImageObject::loadFromJson(const QJsonObject& obj)
 {
     // Load base class properties
@@ -256,6 +300,10 @@ void ImageObject::loadFromJson(const QJsonObject& obj)
             if (size.isEmpty() && !cachedPixmap.isNull()) {
                 size = cachedPixmap.size();
             }
+        } else {
+            // Maybe a format that only a newer version can read
+            keepField(QStringLiteral("embeddedImageData"), obj["embeddedImageData"]);
+            keepField(QStringLiteral("embeddedImageFormat"), obj["embeddedImageFormat"]);
         }
     }
     // Note: If no embedded data, caller should call loadImage() with the appropriate base path
@@ -267,10 +315,11 @@ bool ImageObject::loadImage(const QString& basePath)
         return false;
     }
     
-    QString path = fullPath(basePath);
-    
-    // Try to load the image
-    QImage image(path);
+    return adoptFileImage(QImage(fullPath(basePath)));
+}
+
+bool ImageObject::adoptFileImage(const QImage& image)
+{
     if (image.isNull()) {
         return false;
     }
@@ -280,7 +329,7 @@ bool ImageObject::loadImage(const QString& basePath)
     clearDisplayCache();
     m_encodedAssetData.clear();
 
-    // The file we just read exists, so the asset is confirmed persisted.
+    // The image was read from its file, so the asset is confirmed persisted.
     m_assetPersisted = true;
 
     // Update aspect ratio if this is the first load
@@ -411,18 +460,13 @@ void ImageObject::resizeToHeight(qreal newHeight)
 
 QString ImageObject::fullPath(const QString& basePath) const
 {
-    if (imagePath.isEmpty()) {
-        return QString();
-    }
-    
-    // Check if path is already absolute (legacy support)
-    QFileInfo info(imagePath);
-    if (info.isAbsolute()) {
-        return imagePath;
-    }
-    
-    // Resolve relative to base path
-    if (basePath.isEmpty()) {
+    return resolvePath(imagePath, basePath);
+}
+
+QString ImageObject::resolvePath(const QString& imagePath, const QString& basePath)
+{
+    // Absolute paths are legacy; without a base there is nothing to resolve
+    if (imagePath.isEmpty() || basePath.isEmpty() || QFileInfo(imagePath).isAbsolute()) {
         return imagePath;
     }
     
