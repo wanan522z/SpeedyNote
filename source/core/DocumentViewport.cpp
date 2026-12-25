@@ -1340,7 +1340,7 @@ bool DocumentViewport::applyRestoredEdgelessPosition()
     // Calculate pan offset to center the saved position
     QPointF lastPos = m_document->edgelessLastPosition();
     if (lastPos.isNull() && m_document->viewState.zoom <= 0) {
-        return false;  // No saved position
+        return true;  // No saved position; there is nothing left to restore.
     }
     
     QPointF viewportCenter(width() / 2.0, height() / 2.0);
